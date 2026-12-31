@@ -3,7 +3,7 @@ import random, subprocess, sys, pathlib, textwrap
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image, ImageDraw, ImageFont
 root = pathlib.Path(__file__).resolve().parent.parent
-exe = root / 'build/Release/veilcast-scan.exe'
+exe = root / 'build/Release/castcloak-scan.exe'
 out = root / 'test/frames'; out.mkdir(exist_ok=True)
 words = (root / 'src/bip39-english.txt').read_text().split()
 prose = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8', errors='ignore').split()

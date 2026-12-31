@@ -2,7 +2,7 @@
 import random, subprocess, sys, pathlib
 from PIL import Image, ImageDraw, ImageFont
 root = pathlib.Path(__file__).resolve().parent.parent
-exe = sys.argv[1] if len(sys.argv) > 1 else root / 'build/Release/veilcast-scan.exe'
+exe = sys.argv[1] if len(sys.argv) > 1 else root / 'build/Release/castcloak-scan.exe'
 out = root / 'test/frames'; out.mkdir(exist_ok=True)
 words = (root / 'src/bip39-english.txt').read_text().split(); rng = random.Random(3)
 F = lambda px, name='segoeui.ttf': ImageFont.truetype(name, px)

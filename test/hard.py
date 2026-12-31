@@ -26,7 +26,7 @@ A = [0, 3, -4, 7, -8, 12]
 for name, font, size in (('paper-print', 'arial.ttf', 40), ('paper-small', 'arial.ttf', 24), ('hand-segoeprint', 'segoepr.ttf', 40), ('hand-inkfree', 'Inkfree.ttf', 46), ('hand-segoescript', 'segoesc.ttf', 40)):
     add(name, lambda t: paper(font, size, A[t], 1.0))
 r = {}
-for l in subprocess.run([root/'build/Release/veilcast-scan.exe', '--image', *[str(p) for _, p in cases]], capture_output=True, text=True, check=True).stdout.splitlines():
+for l in subprocess.run([root/'build/Release/castcloak-scan.exe', '--image', *[str(p) for _, p in cases]], capture_output=True, text=True, check=True).stdout.splitlines():
     n, rule, score, ms, *_ = l.split('\t'); r[n] = (rule, float(score), float(ms))
 for name in dict.fromkeys(c[0] for c in cases):
     g = [r[p.name] for n, p in cases if n == name]; print(f'{name:17} caught {sum(x[0] != "clean" for x in g)}/{len(g)}  scores {" ".join(f"{x[1]:.1f}" for x in g)}  max {max(x[2] for x in g):.0f} ms')

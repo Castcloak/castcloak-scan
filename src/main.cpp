@@ -1,9 +1,9 @@
-// veilcast-scan: decides whether one frame is safe to broadcast. Runs offline and never writes what it reads.
-//   veilcast-scan --serve <mapping> <request-event> <app-pid>
-//   veilcast-scan --image <png>...      print verdicts for files (testing)
-//   veilcast-scan --windows             print whether any open window or process name matches (testing)
+// castcloak-scan: decides whether one frame is safe to broadcast. Runs offline and never writes what it reads.
+//   castcloak-scan --serve <mapping> <request-event> <app-pid>
+//   castcloak-scan --image <png>...      print verdicts for files (testing)
+//   castcloak-scan --windows             print whether any open window or process name matches (testing)
 #include "detect.hpp"
-#include "veil-guard-protocol.h"
+#include "cloak-guard-protocol.h"
 
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
@@ -324,11 +324,11 @@ WindowFindings CheckWindows()
 	return findings;
 }
 
-void Answer(veil_shared &shared, int verdict, const std::string &reason)
+void Answer(cloak_shared &shared, int verdict, const std::string &reason)
 {
 	shared.verdict = verdict;
 	strncpy_s(shared.reason, reason.c_str(), _TRUNCATE);
-	InterlockedExchange(&shared.state, VEIL_SLOT_DONE);
+	InterlockedExchange(&shared.state, CLOAK_SLOT_DONE);
 }
 
 int Serve(const wchar_t *mappingName, const wchar_t *eventName, DWORD appPid)
@@ -338,27 +338,27 @@ int Serve(const wchar_t *mappingName, const wchar_t *eventName, DWORD appPid)
 	handle mapping(OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, mappingName));
 	if (!app || !request || !mapping)
 		return 2;
-	auto *shared = static_cast<veil_shared *>(MapViewOfFile(mapping.get(), FILE_MAP_ALL_ACCESS, 0, 0, sizeof(veil_shared)));
-	if (!shared || shared->magic != VEIL_PROTOCOL_MAGIC || shared->version != VEIL_PROTOCOL_VERSION)
+	auto *shared = static_cast<cloak_shared *>(MapViewOfFile(mapping.get(), FILE_MAP_ALL_ACCESS, 0, 0, sizeof(cloak_shared)));
+	if (!shared || shared->magic != CLOAK_PROTOCOL_MAGIC || shared->version != CLOAK_PROTOCOL_VERSION)
 		return 3;
 
 	TiledReader reader;
 	HANDLE waits[] = {request.get(), app.get()};
 	while (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0) {
-		if (InterlockedCompareExchange(&shared->state, 0, 0) != VEIL_SLOT_SUBMITTED)
+		if (InterlockedCompareExchange(&shared->state, 0, 0) != CLOAK_SLOT_SUBMITTED)
 			continue;
 		try {
 			const uint32_t width = shared->width, height = shared->height;
-			if (!width || !height || width > VEIL_MAX_WIDTH || height > VEIL_MAX_HEIGHT)
+			if (!width || !height || width > CLOAK_MAX_WIDTH || height > CLOAK_MAX_HEIGHT)
 				throw std::runtime_error("bad frame size");
 			// Names of windows only matter while the scene shows windows.
 			const WindowFindings windows = shared->captures_windows ? CheckWindows() : WindowFindings();
 			std::string rule = windows.rule;
 			if (rule.empty())
 				rule = DetectInColumns(reader.Read(shared->pixels, width, height), windows.hint);
-			Answer(*shared, rule.empty() ? VEIL_VERDICT_CLEAN : VEIL_VERDICT_DANGER, rule);
+			Answer(*shared, rule.empty() ? CLOAK_VERDICT_CLEAN : CLOAK_VERDICT_DANGER, rule);
 		} catch (...) {
-			Answer(*shared, VEIL_VERDICT_ERROR, "scanner-error");
+			Answer(*shared, CLOAK_VERDICT_ERROR, "scanner-error");
 		}
 	}
 	return 0;
@@ -417,6 +417,6 @@ int wmain(int argc, wchar_t **argv)
 		fprintf(stderr, "error: %s\n", e.what());
 		return 1;
 	}
-	fputs("usage: veilcast-scan --serve <mapping> <event> <pid> | --image <png>... | --windows\n", stderr);
+	fputs("usage: castcloak-scan --serve <mapping> <event> <pid> | --image <png>... | --windows\n", stderr);
 	return 64;
 }
