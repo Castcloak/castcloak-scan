@@ -8,3 +8,5 @@ and talks to the app through `include/cloak-guard-protocol.h`. It works offline 
     python test/eval.py <any long English text file> [random seed]
 
 Copy `castcloak-scan.exe` next to `obs64.exe`. Without it Castcloak only sends the protection screen.
+
+License: GNU GPL version 2 or later, see `LICENSE`.
