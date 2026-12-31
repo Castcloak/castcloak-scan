@@ -43,6 +43,31 @@ SoftwareBitmap WrapPixels(const uint8_t *pixels, uint32_t width, uint32_t height
 	return SoftwareBitmap::CreateCopyFromBuffer(buffer, BitmapPixelFormat::Bgra8, width, height);
 }
 
+// Doubles the size with linear interpolation. Recognition misses text below about 12 pixels otherwise.
+std::vector<uint8_t> Enlarge(const std::vector<uint8_t> &in, uint32_t w, uint32_t h)
+{
+	const size_t row = size_t(w) * 4, wide = row * 2;
+	std::vector<uint8_t> out(wide * h * 2);
+	for (uint32_t y = 0; y < h; y++) {
+		const uint8_t *src = &in[y * row];
+		uint8_t *dst = &out[y * 2 * wide];
+		for (uint32_t x = 0; x < w; x++) {
+			const uint8_t *here = src + x * 4, *next = x + 1 < w ? here + 4 : here;
+			for (int c = 0; c < 4; c++) {
+				dst[x * 8 + c] = here[c];
+				dst[x * 8 + 4 + c] = static_cast<uint8_t>((here[c] + next[c] + 1) >> 1);
+			}
+		}
+	}
+	for (uint32_t y = 0; y < h; y++) {
+		const uint8_t *above = &out[y * 2 * wide], *below = y + 1 < h ? above + 2 * wide : above;
+		uint8_t *between = &out[(y * 2 + 1) * wide];
+		for (size_t i = 0; i < wide; i++)
+			between[i] = static_cast<uint8_t>((above[i] + below[i] + 1) >> 1);
+	}
+	return out;
+}
+
 // Recognition time grows with the amount of text, so the frame is split into overlapping tiles that are read
 // in parallel, and a tile whose pixels did not change keeps its previous text.
 class TiledReader {
@@ -76,7 +101,7 @@ public:
 			if (pixels == tiles[i].pixels)
 				continue;
 			tiles[i].pixels.clear(); // stays empty if recognition throws, so stale text is never reused
-			auto result = tiles[i].engine.RecognizeAsync(WrapPixels(pixels.data(), w, h));
+			auto result = tiles[i].engine.RecognizeAsync(WrapPixels(Enlarge(pixels, w, h).data(), w * 2, h * 2));
 			pending.push_back({&tiles[i], std::move(pixels), result});
 		}
 		for (auto &p : pending) {
@@ -99,31 +124,57 @@ public:
 	}
 };
 
-std::string CheckWindows()
+struct WindowFindings {
+	std::string rule; // block at once
+	bool hint = false; // a web page about recovery phrases: judge the text more strictly, but do not block for the title
+};
+
+std::wstring ProcessNameOf(HWND window)
 {
-	std::string rule;
+	DWORD pid = 0;
+	GetWindowThreadProcessId(window, &pid);
+	handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+	wchar_t path[MAX_PATH];
+	DWORD size = MAX_PATH;
+	if (!process || !QueryFullProcessImageNameW(process.get(), 0, path, &size))
+		return {};
+	const wchar_t *name = wcsrchr(path, L'\\');
+	return name ? name + 1 : path;
+}
+
+WindowFindings CheckWindows()
+{
+	WindowFindings findings;
 	EnumWindows(
 		[](HWND window, LPARAM param) -> BOOL {
 			wchar_t title[512];
 			if (!IsWindowVisible(window) || IsIconic(window) || !GetWindowTextW(window, title, 512))
 				return TRUE;
-			auto &out = *reinterpret_cast<std::string *>(param);
-			out = DetectInWindowName(title);
-			return out.empty();
+			if (DetectInWindowName(title).empty())
+				return TRUE;
+			auto &out = *reinterpret_cast<WindowFindings *>(param);
+			if (IsWebPageTitle(ProcessNameOf(window), title)) {
+				out.hint = true;
+				return TRUE;
+			}
+			out.rule = "window-name";
+			return FALSE;
 		},
-		reinterpret_cast<LPARAM>(&rule));
-	if (!rule.empty())
-		return rule;
+		reinterpret_cast<LPARAM>(&findings));
+	if (!findings.rule.empty())
+		return findings;
 
 	handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
 	PROCESSENTRY32W entry{sizeof(entry)};
 	if (snapshot && Process32FirstW(snapshot.get(), &entry)) {
 		do {
-			if (!DetectInWindowName(entry.szExeFile).empty())
-				return "process-name";
+			if (!DetectInWindowName(entry.szExeFile).empty()) {
+				findings.rule = "process-name";
+				break;
+			}
 		} while (Process32NextW(snapshot.get(), &entry));
 	}
-	return {};
+	return findings;
 }
 
 void Answer(veil_shared &shared, int verdict, const std::string &reason)
@@ -153,9 +204,11 @@ int Serve(const wchar_t *mappingName, const wchar_t *eventName, DWORD appPid)
 			const uint32_t width = shared->width, height = shared->height;
 			if (!width || !height || width > VEIL_MAX_WIDTH || height > VEIL_MAX_HEIGHT)
 				throw std::runtime_error("bad frame size");
-			std::string rule = CheckWindows();
+			// Names of windows only matter while the scene shows windows.
+			const WindowFindings windows = shared->captures_windows ? CheckWindows() : WindowFindings();
+			std::string rule = windows.rule;
 			if (rule.empty())
-				rule = DetectInColumns(reader.Read(shared->pixels, width, height));
+				rule = DetectInColumns(reader.Read(shared->pixels, width, height), windows.hint);
 			Answer(*shared, rule.empty() ? VEIL_VERDICT_CLEAN : VEIL_VERDICT_DANGER, rule);
 		} catch (...) {
 			Answer(*shared, VEIL_VERDICT_ERROR, "scanner-error");
@@ -175,7 +228,7 @@ int ScanImages(int count, wchar_t **paths)
 		bitmap.CopyToBuffer(pixels);
 		auto start = std::chrono::steady_clock::now();
 		auto columns = reader.Read(pixels.data(), bitmap.PixelWidth(), bitmap.PixelHeight());
-		std::string rule = DetectInColumns(columns);
+		std::string rule = DetectInColumns(columns, false);
 		double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 		size_t words = 0;
 		SeedRun best;
@@ -206,8 +259,8 @@ int wmain(int argc, wchar_t **argv)
 		if (argc >= 3 && !wcscmp(argv[1], L"--image"))
 			return ScanImages(argc - 2, argv + 2);
 		if (argc == 2 && !wcscmp(argv[1], L"--windows")) {
-			std::string rule = CheckWindows();
-			puts(rule.empty() ? "clean" : rule.c_str());
+			const WindowFindings windows = CheckWindows();
+			puts(!windows.rule.empty() ? windows.rule.c_str() : windows.hint ? "hint" : "clean");
 			return 0;
 		}
 	} catch (const hresult_error &e) {

@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define VEIL_PROTOCOL_MAGIC 0x4C494556u /* "VEIL" */
-#define VEIL_PROTOCOL_VERSION 1u
+#define VEIL_PROTOCOL_VERSION 2u
 #define VEIL_MAX_WIDTH 2560u
 #define VEIL_MAX_HEIGHT 1440u
 #define VEIL_REASON_SIZE 128
@@ -22,6 +22,7 @@ struct veil_shared {
 	volatile long state;
 	uint32_t width;
 	uint32_t height;
+	uint32_t captures_windows; /* nonzero when a visible source captures windows, a game or a monitor */
 	int32_t verdict;
 	char reason[VEIL_REASON_SIZE]; /* UTF-8. Names the rule that matched, never the matched text. */
 	uint8_t pixels[VEIL_MAX_WIDTH * VEIL_MAX_HEIGHT * 4]; /* BGRA, tightly packed */

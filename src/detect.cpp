@@ -185,14 +185,14 @@ SeedRun FindSeedRun(const std::vector<TextLine> &lines)
 	return best;
 }
 
-std::string DetectInColumns(const std::vector<std::vector<TextLine>> &columns)
+std::string DetectInColumns(const std::vector<std::vector<TextLine>> &columns, bool hint)
 {
 	std::wstring page;
 	for (const auto &column : columns)
 		for (const auto &line : column)
 			for (const auto &word : line)
 				page += Squash(word);
-	const double threshold = ContainsAny(page, kSecretNames) ? kThresholdWithContext : kThreshold;
+	const double threshold = hint || ContainsAny(page, kSecretNames) ? kThresholdWithContext : kThreshold;
 	const bool keyContext = ContainsAny(page, kKeyContext);
 
 	for (const auto &column : columns) {
@@ -208,4 +208,22 @@ std::string DetectInColumns(const std::vector<std::vector<TextLine>> &columns)
 std::string DetectInWindowName(std::wstring_view title)
 {
 	return ContainsAny(Squash(title), kSecretNames) ? "window-name" : std::string();
+}
+
+bool IsWebPageTitle(std::wstring_view process, std::wstring_view title)
+{
+	auto lower = [](std::wstring_view in) {
+		std::wstring out(in);
+		std::transform(out.begin(), out.end(), out.begin(), [](wchar_t c) { return (wchar_t)towlower(c); });
+		return out;
+	};
+	static constexpr std::wstring_view browsers[] = {L"chrome.exe", L"msedge.exe",  L"whale.exe",   L"firefox.exe",
+							 L"brave.exe",  L"vivaldi.exe", L"opera.exe", L"arc.exe"};
+	static constexpr std::wstring_view files[] = {L".txt", L".pdf", L".png",  L".jpg", L".jpeg", L".webp", L".md",
+						      L".csv", L".json", L".html", L".doc", L".docx", L".heic", L".rtf"};
+	const std::wstring name = lower(process), text = lower(title);
+	if (std::find(std::begin(browsers), std::end(browsers), name) == std::end(browsers))
+		return false;
+	return std::none_of(std::begin(files), std::end(files),
+			    [&](std::wstring_view ext) { return text.find(ext) != std::wstring::npos; });
 }
