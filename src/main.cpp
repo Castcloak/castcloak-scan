@@ -18,6 +18,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <future>
 
 using namespace winrt;
 using namespace Windows::Graphics::Imaging;
@@ -68,58 +70,203 @@ std::vector<uint8_t> Enlarge(const std::vector<uint8_t> &in, uint32_t w, uint32_
 	return out;
 }
 
+struct Rect {
+	uint32_t left = 0, top = 0, right = 0, bottom = 0;
+	uint32_t Width() const { return right - left; }
+	uint32_t Height() const { return bottom - top; }
+	bool Touches(const Rect &o) const { return left < o.right && o.left < right && top < o.bottom && o.top < bottom; }
+};
+
 // Recognition time grows with the amount of text, so the frame is split into overlapping tiles that are read
-// in parallel, and a tile whose pixels did not change keeps its previous text.
+// in parallel, and a tile whose pixels did not change keeps its previous text. When only a part of a tile changed,
+// only that part is read, unless it shows words: those are judged together with everything around them.
 class TiledReader {
 	static constexpr uint32_t kCols = 2, kRows = 8, kOverlapX = 320, kOverlapY = 32;
+	static constexpr uint32_t kMargin = 32; // recognition needs some space around text
+	struct PlacedLine {
+		TextLine words;
+		Rect box;
+	};
 	struct Tile {
 		OcrEngine engine = CreateEngine();
 		std::vector<uint8_t> pixels;
-		std::vector<TextLine> lines;
+		std::vector<PlacedLine> lines;
+		uint32_t width = 0;
+		bool patched = false; // has parts that were read on their own
 	};
 	std::vector<Tile> tiles{kCols * kRows};
+	size_t refresh = 0, scans = 0;
+
+	static std::vector<PlacedLine> Recognize(Tile &tile, const std::vector<uint8_t> &pixels, uint32_t width, const Rect &part)
+	{
+		const uint32_t w = part.Width(), h = part.Height();
+		std::vector<uint8_t> cut;
+		const bool whole = size_t(w) * h * 4 == pixels.size();
+		if (!whole) {
+			cut.resize(size_t(w) * h * 4);
+			for (uint32_t y = 0; y < h; y++)
+				memcpy(&cut[size_t(y) * w * 4], &pixels[(size_t(part.top + y) * width + part.left) * 4], size_t(w) * 4);
+		}
+		const auto result = tile.engine.RecognizeAsync(WrapPixels(Enlarge(whole ? pixels : cut, w, h).data(), w * 2, h * 2)).get();
+		std::vector<PlacedLine> lines;
+		for (const auto &line : result.Lines()) {
+			PlacedLine placed;
+			float left = 1e9f, top = 1e9f, right = 0, bottom = 0;
+			for (const auto &word : line.Words()) {
+				const auto box = word.BoundingRect();
+				left = std::min(left, box.X), top = std::min(top, box.Y);
+				right = std::max(right, box.X + box.Width), bottom = std::max(bottom, box.Y + box.Height);
+				placed.words.emplace_back(word.Text());
+			}
+			if (placed.words.empty())
+				continue;
+			placed.box = {part.left + uint32_t(std::max(left, 0.0f) / 2), part.top + uint32_t(std::max(top, 0.0f) / 2),
+				      part.left + uint32_t(right / 2) + 1, part.top + uint32_t(bottom / 2) + 1};
+			lines.push_back(std::move(placed));
+		}
+		return lines;
+	}
+
+	// The changed parts, side by side, each widened until it cuts through no line that was read before.
+	static std::vector<Rect> ChangedParts(const Tile &tile, const std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
+	{
+		constexpr uint32_t kStep = 16;
+		struct Span {
+			uint32_t top = UINT32_MAX, bottom = 0;
+		};
+		std::vector<Span> spans((width + kStep - 1) / kStep);
+		for (uint32_t y = 0; y < height; y++) {
+			const uint8_t *before = &tile.pixels[size_t(y) * width * 4], *after = &pixels[size_t(y) * width * 4];
+			if (!memcmp(before, after, size_t(width) * 4))
+				continue;
+			for (uint32_t i = 0; i < spans.size(); i++) {
+				const size_t x = size_t(i) * kStep * 4, n = size_t(std::min(kStep, width - i * kStep)) * 4;
+				if (memcmp(before + x, after + x, n))
+					spans[i] = {std::min(spans[i].top, y), y + 1};
+			}
+		}
+		std::vector<Rect> parts;
+		for (uint32_t i = 0; i < spans.size(); i++) {
+			if (!spans[i].bottom)
+				continue;
+			const Rect part{i * kStep > kMargin ? i * kStep - kMargin : 0, spans[i].top > kMargin ? spans[i].top - kMargin : 0,
+					std::min(width, (i + 1) * kStep + kMargin), std::min(height, spans[i].bottom + kMargin)};
+			parts.push_back(part);
+		}
+		const auto absorb = [](Rect &part, const Rect &other) {
+			const Rect joined{std::min(part.left, other.left), std::min(part.top, other.top), std::max(part.right, other.right),
+					  std::max(part.bottom, other.bottom)};
+			const bool grew = joined.Width() != part.Width() || joined.Height() != part.Height();
+			part = joined;
+			return grew;
+		};
+		for (bool grew = true; grew;) {
+			grew = false;
+			for (size_t i = 0; i < parts.size(); i++) {
+				for (const PlacedLine &line : tile.lines)
+					if (parts[i].Touches(line.box))
+						grew |= absorb(parts[i], {line.box.left, line.box.top, std::min(width, line.box.right),
+									  std::min(height, line.box.bottom)});
+				for (size_t j = parts.size(); j-- > i + 1;) {
+					if (!parts[i].Touches(parts[j]))
+						continue;
+					absorb(parts[i], parts[j]);
+					parts.erase(parts.begin() + j);
+					grew = true;
+				}
+			}
+		}
+		return parts;
+	}
+
+	// Numbers and picture noise cannot be part of a phrase or key; anything with letters can.
+	static bool ShowsWords(const std::vector<PlacedLine> &lines)
+	{
+		for (const PlacedLine &line : lines)
+			for (const auto &word : line.words)
+				if (std::count_if(word.begin(), word.end(), [](wchar_t c) { return (c | 32) >= L'a' && (c | 32) <= L'z'; }) >= 3)
+					return true;
+		return false;
+	}
+
+	static void ReadTile(Tile &tile, const uint8_t *frame, uint32_t frameWidth, const Rect &area, bool whole)
+	{
+		const uint32_t w = area.Width(), h = area.Height();
+		std::vector<uint8_t> pixels(size_t(w) * h * 4);
+		for (uint32_t y = 0; y < h; y++)
+			memcpy(&pixels[size_t(y) * w * 4], frame + (size_t(area.top + y) * frameWidth + area.left) * 4, size_t(w) * 4);
+		const bool changed = pixels != tile.pixels;
+		if (!changed && !whole)
+			return;
+
+		if (!whole && tile.width == w && tile.pixels.size() == pixels.size()) {
+			const auto parts = ChangedParts(tile, pixels, w, h);
+			size_t size = 0;
+			for (const Rect &part : parts)
+				size += size_t(part.Width()) * part.Height();
+			if (size * 10 < size_t(w) * h * 7) {
+				auto lines = std::move(tile.lines);
+				tile.pixels.clear(); // stays empty if recognition throws, so stale text is never reused
+				bool words = false;
+				for (const Rect &part : parts) {
+					auto found = Recognize(tile, pixels, w, part);
+					if (words = ShowsWords(found); words)
+						break;
+					std::erase_if(lines, [&](const PlacedLine &line) { return part.Touches(line.box); });
+					lines.insert(lines.end(), std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
+				}
+				if (!words) {
+					tile.lines = std::move(lines);
+					tile.pixels = std::move(pixels);
+					tile.patched = true;
+					return;
+				}
+			}
+		}
+		tile.pixels.clear();
+		tile.lines = Recognize(tile, pixels, w, {0, 0, w, h});
+		tile.pixels = std::move(pixels);
+		tile.width = w;
+		tile.patched = false;
+	}
 
 public:
-	int lastRead = 0;
-
 	std::vector<std::vector<TextLine>> Read(const uint8_t *frame, uint32_t width, uint32_t height)
 	{
-		struct Pending {
-			Tile *tile;
-			std::vector<uint8_t> pixels;
-			Windows::Foundation::IAsyncOperation<OcrResult> result;
-		};
-		std::vector<Pending> pending;
+		// Now and then one patched tile is read as a whole, so a small part that was misread does not stay that way.
+		size_t whole = tiles.size();
+		const bool due = ++scans % 3 == 0;
+		for (size_t i = 0; due && i < tiles.size() && whole == tiles.size(); i++)
+			if (tiles[(refresh + i) % tiles.size()].patched)
+				whole = (refresh + i) % tiles.size();
+		if (whole < tiles.size())
+			refresh = whole + 1;
+
+		std::vector<std::future<void>> pending;
 		for (uint32_t i = 0; i < tiles.size(); i++) {
-			const uint32_t left = width * (i % kCols) / kCols, top = height * (i / kCols) / kRows;
-			const uint32_t right = std::min(width, width * (i % kCols + 1) / kCols + kOverlapX);
-			const uint32_t bottom = std::min(height, height * (i / kCols + 1) / kRows + kOverlapY);
-			const uint32_t w = right - left, h = bottom - top;
-			std::vector<uint8_t> pixels(size_t(w) * h * 4);
-			for (uint32_t y = 0; y < h; y++)
-				memcpy(&pixels[size_t(y) * w * 4], frame + (size_t(top + y) * width + left) * 4, size_t(w) * 4);
-			if (pixels == tiles[i].pixels)
-				continue;
-			tiles[i].pixels.clear(); // stays empty if recognition throws, so stale text is never reused
-			auto result = tiles[i].engine.RecognizeAsync(WrapPixels(Enlarge(pixels, w, h).data(), w * 2, h * 2));
-			pending.push_back({&tiles[i], std::move(pixels), result});
+			const Rect area{width * (i % kCols) / kCols, height * (i / kCols) / kRows,
+					std::min(width, width * (i % kCols + 1) / kCols + kOverlapX),
+					std::min(height, height * (i / kCols + 1) / kRows + kOverlapY)};
+			pending.push_back(std::async(std::launch::async, [this, i, frame, width, area, whole] {
+				ReadTile(tiles[i], frame, width, area, i == whole);
+			}));
 		}
-		for (auto &p : pending) {
-			std::vector<TextLine> lines;
-			for (const auto &line : p.result.get().Lines()) {
-				TextLine words;
-				for (const auto &word : line.Words())
-					words.emplace_back(word.Text());
-				lines.push_back(std::move(words));
+		std::exception_ptr failed;
+		for (auto &task : pending) { // wait for all of them: they use the frame
+			try {
+				task.get();
+			} catch (...) {
+				failed = std::current_exception();
 			}
-			p.tile->lines = std::move(lines);
-			p.tile->pixels = std::move(p.pixels);
 		}
-		lastRead = static_cast<int>(pending.size());
+		if (failed)
+			std::rethrow_exception(failed);
+
 		// Rows of one column are joined, so a phrase written downwards stays in one piece.
 		std::vector<std::vector<TextLine>> columns(kCols);
 		for (size_t i = 0; i < tiles.size(); i++)
-			columns[i % kCols].insert(columns[i % kCols].end(), tiles[i].lines.begin(), tiles[i].lines.end());
+			for (const PlacedLine &line : tiles[i].lines)
+				columns[i % kCols].push_back(line.words);
 		return columns;
 	}
 };
